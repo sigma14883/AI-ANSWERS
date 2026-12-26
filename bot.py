@@ -501,5 +501,152 @@ async def run_command(bot: Bot, owner: int, chat: int, private_to: int,
 
     async def post(text):
         for part in chunks(PREFIX + text):
-            await bot.send_message(chat, part, business_connection_id=connection,
+            await bot.send_message(chat, part, business_connection_id=connection,                                   parse_mode=None)
+
+    try:
+        if name == "help":
+            return await tell(HELP, parse_mode="HTML")
+        if name in ("on", "off"):
+            mute(owner, chat, name == "off")
+            return await tell("🔇 Автоответ в этом чате выключен" if name == "off"
+                              else "🔊 Автоответ в этом чате включён")
+        if name == "clear":
+            forget(owner, chat)
+            return await tell("🧹 История чата забыта")
+        user = get_user(owner)
+        if not user["key"]:
+            return await tell("Сначала подключите нейросеть: /menu")
+        if name in ("q", "gen", "tr") and not arg:
+            return await tell(f"Добавьте текст после .{name}")
+        if name == "gen":
+            image = await draw(owner, user, arg[:1000])
+            await bot.send_photo(chat, BufferedInputFile(image, "image.jpg"),
+                                 caption="🤖 Сгенерировано ИИ",
+                                 business_connection_id=connection)
+            remember(owner, chat, "assistant", f"(отправлена картинка: {arg[:200]})")
+        elif name == "q":
+            past = history(owner, chat)
+            answer = await complete(owner, user, [
+                {"role": "system", "content": "Ты полезный ИИ-помощник. Отвечай по "
+                 "существу на языке вопроса. Переписка дана как контекст."},
+                *past, {"role": "user", "content": arg}])
+            await post(answer.replace(OWNER_MARK, ""))
+            remember(owner, chat, "assistant", f"(вопрос: {arg})\n{answer}")
+        elif name == "tr":
+            language, _, text = arg.partition(" ")
+            if not text:
+                return await tell("Пример: .tr английский привет, как дела?")
+            answer = await complete(owner, user, [{"role": "user", "content":
+                f"Переведи на {language}. Верни только перевод:\n{text}"}])
+            await post(answer)
+            remember(owner, chat, "assistant", answer)
+        elif name == "sum":
+            past = history(owner, chat, KEEP)
+            if not past:
+                return await tell("История этого чата пока пустая")
+            dialog = "\n".join(
+                f"{'Собеседник' if m['role'] == 'user' else 'Я'}: {m['content']}"
+                for m in past)
+            answer = await complete(owner, user, [{"role": "user", "content":
+                "Кратко перескажи переписку и отметь, что ждёт моего ответа:\n" + dialog}])
+            for part in chunks("📋 " + answer):
+                await tell(part, parse_mode=None)
+    except Exception as e:
+        await tell("❌ " + error_text(e), parse_mode=None)
+
+
+@dp.message(F.chat.type == "private", F.text)
+async def private_text(message: Message, bot: Bot):
+    uid = message.from_user.id
+    if data := state.get(uid):
+        await setup_step(message, bot, data)
+    elif (command := parse_command(message.text)) and command[0] in ("q", "gen", "help"):
+        await run_command(bot, uid, message.chat.id, uid, *command, None)
+    else:
+        await message.answer("Меню: /menu, команды: /help")
+
+
+# ---------- бизнес-сообщения ----------
+def can_reply(conn: BusinessConnection) -> bool:
+    return bool(conn.is_enabled and conn.rights and conn.rights.can_reply)
+
+
+@dp.business_connection()
+async def on_connection(conn: BusinessConnection, bot: Bot):
+    ok = can_reply(conn)
+    set_field(conn.user.id, "connected", int(ok))
+    try:
+        await bot.send_message(
+            conn.user_chat_id,
+            "🎉 Бот подключён! Команды: /help" if ok else
+            "⚠️ Бот отключён или ему не разрешено отвечать.")
+    except Exception:
+        logging.info("Не удалось уведомить пользователя")
+
+
+async def reply_later(message: Message, owner: int):
+    await asyncio.sleep(DELAY)
+    chat = message.chat.id
+    user = get_user(owner)
+    if not user["key"] or not user["enabled"] or is_muted(owner, chat):
+        return
+    system = (user["prompt"] + f"\nСообщения с пометкой «{OWNER_MARK.strip()}» владелец "
+              "написал сам. Учитывай их, но пометку никогда не пиши. Если собеседник "
+              "прислал несколько сообщений подряд, ответь на все одним.")
+    try:
+        extra = {"max_tokens": 1500} if user["provider"] == "gigachat" else {}
+        answer = await complete(owner, user, [
+            {"role": "system", "content": system}, *history(owner, chat)], **extra)
+        answer = answer.replace(OWNER_MARK.strip(), "").strip()
+        if user["provider"] == "gigachat":
+            answer = MODEL_NAMES.sub("ИИ-помощник", answer)
+        for part in chunks(PREFIX + answer):
+            await message.answer(part, parse_mode=None)
+        remember(owner, chat, "assistant", answer)
+    except Exception as e:
+        logging.error("Не удалось ответить: %s", error_text(e)[:60])
+
+
+@dp.business_message()
+async def on_business_message(message: Message, bot: Bot):
+    if message.sender_business_bot:
+        return
+    conn = await bot.get_business_connection(message.business_connection_id)
+    owner, chat = conn.user.id, message.chat.id
+    set_field(owner, "connected", int(can_reply(conn)))
+    mine = message.from_user.id == owner
+    text = message.text or message.caption
+    key = (owner, chat)
+
+    command = parse_command(text) if mine else None
+    if command:
+        if command[0] in ("q", "gen", "tr") and (task := pending.pop(key, None)):
+            task.cancel()
+        try:  # сработает, только если выдано право на удаление
+            await bot.delete_business_messages(conn.id, [message.message_id])
+        except Exception:
+            pass
+        if can_reply(conn):
+            await run_command(bot, owner, chat, conn.user_chat_id, *command, conn.id)
+        return
+
+    if task := pending.pop(key, None):
+        task.cancel()
+    if not get_user(owner)["key"] or not text:
+        return
+    remember(owner, chat, "assistant" if mine else "user",
+             OWNER_MARK + text if mine else text)
+    if (not mine and can_reply(conn) and not message.from_user.is_bot
+            and not text.startswith(PREFIX.strip())):
+        pending[key] = asyncio.create_task(reply_later(message, owner))
+
+
+async def main():
+    logging.basicConfig(level=logging.INFO)
+    await dp.start_polling(Bot(BOT_TOKEN))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
       
